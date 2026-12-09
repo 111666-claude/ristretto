@@ -168,6 +168,138 @@ func (p *defaultPolicy[V]) Add(key uint64, cost int64) ([]*Item[V], bool) {
 	return victims, true
 }
 
+// AddBatch decides atomically whether a whole batch of items should be
+// admitted. It returns the hashes of the newly added keys, the victims that
+// must be evicted from the store, and whether the batch is admitted.
+//
+// The admission and eviction planning is a dry run against projected state;
+// the policy is mutated only once a complete plan exists, so a false result
+// leaves every counter and cost untouched. Existing keys in the batch are
+// treated as cost updates and, like the per-key Add path, can never be
+// evicted by their own batch: the sampler only considers resident keys that
+// are not part of the batch. If evicting every such key is still not enough,
+// the whole batch is rejected, so a committed batch always contains every
+// one of its entries.
+func (p *defaultPolicy[V]) AddBatch(items []Item[V]) (newKeys []uint64, victims []*Item[V], admitted bool) {
+	p.Lock()
+	defer p.Unlock()
+
+	ev := p.evict
+	maxCost := ev.getMaxCost()
+
+	// A single item larger than the whole cache can never be admitted.
+	for _, i := range items {
+		if i.Cost > maxCost {
+			return nil, nil, false
+		}
+	}
+
+	// projectedUsed is the cost state once the batch's updates are applied.
+	// Entries are already de-duplicated by key.
+	projectedUsed := ev.used
+	// batchKeys holds every key carried by the batch; these are protected
+	// from the sampler.
+	batchKeys := make(map[uint64]struct{}, len(items))
+	newKeys = make([]uint64, 0, len(items))
+	batchCost := int64(0)
+	for _, i := range items {
+		batchKeys[i.Key] = struct{}{}
+		batchCost += i.Cost
+		if prev, found := ev.keyCosts[i.Key]; found {
+			// Existing key: an update. Account for the cost delta but defer
+			// the metrics/keyCosts mutation until the plan commits.
+			projectedUsed += i.Cost - prev
+		} else {
+			newKeys = append(newKeys, i.Key)
+			projectedUsed += i.Cost
+		}
+	}
+
+	// Even with the cache emptied of every non-batch key, the batch cannot
+	// fit: reject without mutating any state.
+	if batchCost > maxCost {
+		return nil, nil, false
+	}
+
+	// The batch is admitted only if every incoming key is at least as
+	// frequently accessed as the least popular eviction candidate.
+	minIncoming := int64(math.MaxInt64)
+	for _, key := range newKeys {
+		if hits := p.admit.Estimate(key); hits < minIncoming {
+			minIncoming = hits
+		}
+	}
+
+	// Planned evictions, applied to a projected view only.
+	plan := make(map[uint64]int64)
+	sample := make([]*policyPair, 0, lfuSample)
+	// inSample keeps the refill pass from inserting the same key twice while
+	// keyCosts itself stays untouched during the dry run.
+	inSample := make(map[uint64]struct{}, lfuSample)
+	roomLeft := func() int64 { return maxCost - projectedUsed }
+
+	// Evict non-batch residents until the projected cost fits.
+	for roomLeft() < 0 {
+		for key, cost := range ev.keyCosts {
+			if len(sample) >= lfuSample {
+				break
+			}
+			if _, isBatchKey := batchKeys[key]; isBatchKey {
+				continue
+			}
+			if _, planned := plan[key]; planned {
+				continue
+			}
+			if _, seen := inSample[key]; seen {
+				continue
+			}
+			sample = append(sample, &policyPair{key, cost})
+			inSample[key] = struct{}{}
+		}
+		if len(sample) == 0 {
+			// No evictable resident remains. Reachable only if the batchCost
+			// guard above did not cover the projection; reject to be safe.
+			return nil, nil, false
+		}
+
+		minKey, minHits, minId, minCost := uint64(0), int64(math.MaxInt64), 0, int64(0)
+		for i, pair := range sample {
+			if hits := p.admit.Estimate(pair.key); hits < minHits {
+				minKey, minHits, minId, minCost = pair.key, hits, i, pair.cost
+			}
+		}
+		if minIncoming < minHits {
+			p.metrics.add(rejectSets, minKey, 1)
+			return nil, nil, false
+		}
+
+		plan[minKey] = minCost
+		projectedUsed -= minCost
+		delete(inSample, minKey)
+		sample[minId] = sample[len(sample)-1]
+		sample = sample[:len(sample)-1]
+	}
+
+	// The plan is complete and fits. Commit it for real, all at once.
+	victims = make([]*Item[V], 0, len(plan))
+	for key, cost := range plan {
+		ev.del(key)
+		victims = append(victims, &Item[V]{Key: key, Cost: cost})
+	}
+	committedNewKeys := make([]uint64, 0, len(newKeys))
+	for _, i := range items {
+		if _, stillPresent := ev.keyCosts[i.Key]; stillPresent {
+			// Existing key: mirror the per-key update path, including metrics.
+			ev.updateIfHas(i.Key, i.Cost)
+		} else {
+			ev.add(i.Key, i.Cost)
+			p.metrics.add(costAdd, i.Key, uint64(i.Cost))
+			committedNewKeys = append(committedNewKeys, i.Key)
+		}
+	}
+	return committedNewKeys, victims, true
+}
+
 func (p *defaultPolicy[V]) Has(key uint64) bool {
 	p.Lock()
 	_, exists := p.evict.keyCosts[key]

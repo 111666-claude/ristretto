@@ -7,6 +7,13 @@ adhere to [Semantic Versioning](http://semver.org/spec/v2.0.0.html) starting v1.
 
 ## [Unreleased]
 
+### Added
+
+- Atomic batch-write API: `Cache.SetBatch` commits a group of entries all-or-nothing (every entry
+  visible on admission, none visible on rejection), alongside a consistent snapshot read in
+  `Cache.GetBatch`. Enabled via the new `Config.EnableBatch` flag; when disabled (the default) the
+  existing Set/Get hot paths are unchanged.
+
 ## [v2.4.2] - 2026-07-07
 
 ### Fixed

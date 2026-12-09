@@ -40,6 +40,11 @@ type store[V any] interface {
 	// Update attempts to update the key with a new value and returns true if
 	// successful.
 	Update(*Item[V]) (V, bool)
+	// CheckShouldUpdate reports whether setting key to value would be allowed
+	// by the configured ShouldUpdate function. It is a read-only pre-check
+	// used by atomic batch writes and mutates nothing. A missing key always
+	// passes, and a conflict-hash mismatch fails just like Update would.
+	CheckShouldUpdate(key, conflict uint64, value V) bool
 	// Cleanup removes items that have an expired TTL.
 	Cleanup(policy *defaultPolicy[V], onEvict func(item *Item[V]))
 	// Clear clears all contents of the store.
@@ -129,6 +134,10 @@ func (sm *shardedMap[V]) Del(key, conflict uint64) (uint64, V) {
 
 func (sm *shardedMap[V]) Update(newItem *Item[V]) (V, bool) {
 	return sm.shards[newItem.Key%numShards].Update(newItem)
+}
+
+func (sm *shardedMap[V]) CheckShouldUpdate(key, conflict uint64, value V) bool {
+	return sm.shards[key%numShards].checkShouldUpdate(key, conflict, value)
 }
 
 func (sm *shardedMap[V]) Cleanup(policy *defaultPolicy[V], onEvict func(item *Item[V])) {
@@ -263,6 +272,24 @@ func (m *lockedMap[V]) Update(newItem *Item[V]) (V, bool) {
 	}
 
 	return item.value, true
+}
+
+// checkShouldUpdate mirrors the guards in lockedMap.Update without mutating
+// the map or the expiration map.
+func (m *lockedMap[V]) checkShouldUpdate(key, conflict uint64, value V) bool {
+	m.RLock()
+	defer m.RUnlock()
+	item, ok := m.data[key]
+	if !ok {
+		return true
+	}
+	if conflict != 0 && conflict != item.conflict {
+		return false
+	}
+	if m.shouldUpdate != nil && !m.shouldUpdate(value, item.value) {
+		return false
+	}
+	return true
 }
 
 func (m *lockedMap[V]) Clear(onEvict func(item *Item[V])) {

@@ -25,6 +25,8 @@ The motivation to build Ristretto comes from the need for a contention-free cach
 - **Fully Concurrent** - you can use as many goroutines as you want with little throughput
   degradation.
 - **Metrics** - optional performance metrics for throughput, hit ratios, and other stats.
+- **Atomic Batch Writes** - `SetBatch` admits or rejects a group of keys as a whole; no
+  half-written batches are ever visible (opt-in via `Config.EnableBatch`).
 - **Simple API** - just figure out your ideal `Config` values and you're off and running.
 
 ## Status
@@ -90,6 +92,38 @@ func main() {
 
   // del value from cache
   cache.Del("key")
+}
+```
+
+### Atomic batch writes
+
+Set `Config.EnableBatch` to opt in. `SetBatch` is synchronous and all-or-nothing: when it returns
+true every entry is visible, when it returns false none of them are. Duplicate keys inside a batch
+resolve last-write-wins, explicit `Cost` is honored per entry (zero falls back to `Config.Cost`),
+and a negative `TTL` on any entry rejects the whole batch.
+
+```go
+cache, err := ristretto.NewCache(&ristretto.Config[string, []byte]{
+  NumCounters: 1e7,
+  MaxCost:     1 << 30,
+  BufferItems: 64,
+  EnableBatch: true,
+})
+if err != nil {
+  panic(err)
+}
+defer cache.Close()
+
+entries := []ristretto.BatchEntry[string, []byte]{
+  {Key: "k1", Value: []byte("v1"), Cost: 1},
+  {Key: "k2", Value: []byte("v2"), Cost: 1, TTL: time.Minute},
+}
+if cache.SetBatch(entries) {
+  // Both k1 and k2 are visible now; no Wait() needed.
+  results := cache.GetBatch([]string{"k1", "k2"})
+  for _, r := range results {
+    fmt.Println(r.Key, r.Found)
+  }
 }
 ```
 

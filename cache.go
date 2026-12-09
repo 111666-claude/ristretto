@@ -74,6 +74,14 @@ type Cache[K Key, V any] struct {
 	// Metrics contains a running log of important statistics like hits, misses,
 	// and dropped items.
 	Metrics *Metrics
+	// batchEnabled gates the atomic batch-write machinery. When false (the
+	// default) the Set/Get paths take their original, lock-free hot paths.
+	batchEnabled bool
+	// batchGate makes a batch commit and a GetBatch snapshot mutually
+	// exclusive. Single-key Gets don't take it: the store's shard locks
+	// already make each individual lookup consistent, so the gate would only
+	// protect multi-key snapshot reads.
+	batchGate sync.RWMutex
 }
 
 // Config is passed to NewCache for creating new Cache instances.
@@ -180,6 +188,13 @@ type Config[K Key, V any] struct {
 
 	// TtlTickerDurationInSec sets the value of time ticker for cleanup keys on TTL expiry.
 	TtlTickerDurationInSec int64
+
+	// EnableBatch turns on the atomic batch-write API (SetBatch / GetBatch).
+	// A batch is admitted or rejected as a whole: on success every entry is
+	// visible, on rejection none of them are. When false (the default) the
+	// regular Set/Get hot paths keep their original, lock-free behavior, and
+	// SetBatch / GetBatch are no-ops.
+	EnableBatch bool
 }
 
 type itemFlag byte
@@ -188,6 +203,7 @@ const (
 	itemNew itemFlag = iota
 	itemDelete
 	itemUpdate
+	itemBatch
 )
 
 // Item is a full representation of what's stored in the cache for each key-value pair.
@@ -199,6 +215,9 @@ type Item[V any] struct {
 	Cost       int64
 	Expiration time.Time
 	wait       chan struct{}
+	// batch carries an atomic batch-write request. Only set for items with
+	// flag == itemBatch.
+	batch *batchRequest[V]
 }
 
 // NewCache returns a new Cache instance and any configuration errors, if any.
@@ -230,6 +249,7 @@ func NewCache[K Key, V any](config *Config[K, V]) (*Cache[K, V], error) {
 		done:               make(chan struct{}),
 		cost:               config.Cost,
 		ignoreInternalCost: config.IgnoreInternalCost,
+		batchEnabled:       config.EnableBatch,
 		cleanupTicker:      time.NewTicker(time.Duration(config.TtlTickerDurationInSec) * time.Second / 2),
 	}
 	cache.storedItems.SetShouldUpdateFn(config.ShouldUpdate)
@@ -462,9 +482,18 @@ loop:
 				close(i.wait)
 				continue
 			}
-			if i.flag != itemUpdate {
-				// In itemUpdate, the value is already set in the storedItems.  So, no need to call
-				// onEvict here.
+			switch i.flag {
+			case itemBatch:
+				// The batch was never committed: release every value the
+				// caller handed over, exactly once.
+				for j := range i.batch.items {
+					c.onEvict(&i.batch.items[j])
+				}
+				close(i.batch.done)
+			case itemUpdate:
+				// In itemUpdate, the value is already set in the storedItems.
+				// So, no need to call onEvict here.
+			default:
 				c.onEvict(i)
 			}
 		default:
@@ -543,11 +572,12 @@ func (c *Cache[K, V]) processItems() {
 				close(i.wait)
 				continue
 			}
-			// Calculate item cost value if new or update.
-			if i.Cost == 0 && c.cost != nil && i.flag != itemDelete {
+			// Calculate item cost value if new or update. Batch items carry
+			// already-finalized per-entry costs and skip this path entirely.
+			if i.Cost == 0 && c.cost != nil && i.flag != itemDelete && i.flag != itemBatch {
 				i.Cost = c.cost(i.Value)
 			}
-			if !c.ignoreInternalCost {
+			if !c.ignoreInternalCost && i.flag != itemBatch {
 				// Add the cost of internally storing the object.
 				i.Cost += itemSize
 			}
@@ -569,6 +599,9 @@ func (c *Cache[K, V]) processItems() {
 
 			case itemUpdate:
 				c.cachePolicy.Update(i.Key, i.Cost)
+
+			case itemBatch:
+				c.processBatch(i.batch)
 
 			case itemDelete:
 				c.cachePolicy.Del(i.Key) // Deals with metrics updates.
