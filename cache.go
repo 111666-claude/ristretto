@@ -71,6 +71,10 @@ type Cache[K Key, V any] struct {
 	ignoreInternalCost bool
 	// cleanupTicker is used to periodically check for entries whose TTL has passed.
 	cleanupTicker *time.Ticker
+	// tracer records an optional bounded event trajectory. It is nil unless
+	// Config.EventBufferSize is positive, in which case every traced call site
+	// pays only a nil-pointer check.
+	tracer *eventTracer
 	// Metrics contains a running log of important statistics like hits, misses,
 	// and dropped items.
 	Metrics *Metrics
@@ -180,6 +184,21 @@ type Config[K Key, V any] struct {
 
 	// TtlTickerDurationInSec sets the value of time ticker for cleanup keys on TTL expiry.
 	TtlTickerDurationInSec int64
+
+	// EventBufferSize enables the optional bounded event trajectory: a ring
+	// buffer retaining cache events (Set, Get hit/miss, Reject, Evict and
+	// Clear), each carrying a monotonic sequence number, the key hash, the cost
+	// and the operation result. When the buffer is full because the consumer is
+	// behind, new events are dropped and counted separately (see
+	// EventsDropped) instead of blocking the data path; the events already
+	// retained are kept and stay in order. A zero or negative value leaves
+	// tracing disabled and adds no per-operation overhead. The size is rounded
+	// up to the next power of two; the default when enabled keeps the ring
+	// within 4 MiB.
+	//
+	// Consume retained events with DrainEvents. A slow consumer only causes
+	// overflow counting; it never slows down or reorders cache operations.
+	EventBufferSize int
 }
 
 type itemFlag byte
@@ -233,6 +252,9 @@ func NewCache[K Key, V any](config *Config[K, V]) (*Cache[K, V], error) {
 		cleanupTicker:      time.NewTicker(time.Duration(config.TtlTickerDurationInSec) * time.Second / 2),
 	}
 	cache.storedItems.SetShouldUpdateFn(config.ShouldUpdate)
+	if config.EventBufferSize > 0 {
+		cache.tracer = newEventTracer(config.EventBufferSize)
+	}
 	cache.onExit = func(val V) {
 		if config.OnExit != nil {
 			config.OnExit(val)
@@ -288,8 +310,10 @@ func (c *Cache[K, V]) Get(key K) (V, bool) {
 	value, ok := c.storedItems.Get(keyHash, conflictHash)
 	if ok {
 		c.Metrics.add(hit, keyHash, 1)
+		c.trace(EventGetHit, keyHash, 0)
 	} else {
 		c.Metrics.add(miss, keyHash, 1)
+		c.trace(EventGetMiss, keyHash, 0)
 	}
 	return value, ok
 }
@@ -479,6 +503,9 @@ loop:
 	if c.Metrics != nil {
 		c.Metrics.Clear()
 	}
+	// A single clear marker after the per-item evict events so consumers can
+	// tell evictions caused by Clear from capacity/TTL evictions.
+	c.trace(EventClear, 0, 0)
 	// Restart processItems goroutine.
 	go c.processItems()
 }
@@ -507,6 +534,40 @@ func (c *Cache[K, V]) RemainingCost() int64 {
 	return c.cachePolicy.Cap()
 }
 
+// trace records an event on the optional bounded event trajectory. When
+// tracing is disabled the tracer is nil and this is a single predictable
+// branch, so the data path pays no allocation or synchronization cost.
+func (c *Cache[K, V]) trace(kind EventKind, keyHash uint64, cost int64) {
+	if c.tracer != nil {
+		c.tracer.record(kind, keyHash, cost)
+	}
+}
+
+// DrainEvents removes and returns the retained event trajectory, oldest first.
+// Each event carries a monotonic sequence number, the key hash, the cost and
+// the operation result. Returns nil when tracing is disabled or no events are
+// buffered. The returned slice is owned by the caller.
+//
+// Draining is optional: a consumer that stops draining only causes further
+// records to be dropped and counted in EventsDropped; retained events are
+// never overwritten or reordered.
+func (c *Cache[K, V]) DrainEvents() []Event {
+	if c == nil || c.tracer == nil {
+		return nil
+	}
+	return c.tracer.drain()
+}
+
+// EventsDropped returns the number of events that could not be retained because
+// the event ring buffer was full (typically because DrainEvents was not called
+// often enough). It is zero when tracing is disabled.
+func (c *Cache[K, V]) EventsDropped() uint64 {
+	if c == nil || c.tracer == nil {
+		return 0
+	}
+	return c.tracer.droppedCount()
+}
+
 // processItems is ran by goroutines processing the Set buffer.
 func (c *Cache[K, V]) processItems() {
 	startTs := make(map[uint64]time.Time)
@@ -531,6 +592,7 @@ func (c *Cache[K, V]) processItems() {
 			c.Metrics.trackEviction(int64(time.Since(ts) / time.Second))
 			delete(startTs, i.Key)
 		}
+		c.trace(EventEvict, i.Key, i.Cost)
 		if c.onEvict != nil {
 			c.onEvict(i)
 		}
@@ -559,8 +621,10 @@ func (c *Cache[K, V]) processItems() {
 					c.storedItems.Set(i)
 					c.Metrics.add(keyAdd, i.Key, 1)
 					trackAdmission(i.Key)
+					c.trace(EventSet, i.Key, i.Cost)
 				} else {
 					c.onReject(i)
+					c.trace(EventReject, i.Key, i.Cost)
 				}
 				for _, victim := range victims {
 					victim.Conflict, victim.Value = c.storedItems.Del(victim.Key, 0)
@@ -569,6 +633,7 @@ func (c *Cache[K, V]) processItems() {
 
 			case itemUpdate:
 				c.cachePolicy.Update(i.Key, i.Cost)
+				c.trace(EventSet, i.Key, i.Cost)
 
 			case itemDelete:
 				c.cachePolicy.Del(i.Key) // Deals with metrics updates.

@@ -7,6 +7,14 @@ adhere to [Semantic Versioning](http://semver.org/spec/v2.0.0.html) starting v1.
 
 ## [Unreleased]
 
+### Added
+
+- Optional bounded event trajectory (`Config.EventBufferSize`, `Cache.DrainEvents`,
+  `Cache.EventsDropped`): a lock-free ring recording Set, Get hit/miss, Reject, Evict
+  and Clear events with monotonic sequence numbers, key hashes, costs and results.
+  Recording never blocks the data path; overflow when the consumer is behind is
+  counted separately and retained events preserve their order.
+
 ## [v2.4.2] - 2026-07-07
 
 ### Fixed

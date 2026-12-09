@@ -25,6 +25,10 @@ The motivation to build Ristretto comes from the need for a contention-free cach
 - **Fully Concurrent** - you can use as many goroutines as you want with little throughput
   degradation.
 - **Metrics** - optional performance metrics for throughput, hit ratios, and other stats.
+- **Event Trajectory** - optional bounded, lock-free ring of per-operation events
+  (Set, Get hit/miss, Reject, Evict, Clear) with monotonic sequence numbers, key
+  hashes and costs. A slow consumer never blocks the cache; overflow is counted
+  separately.
 - **Simple API** - just figure out your ideal `Config` values and you're off and running.
 
 ## Status
@@ -92,6 +96,42 @@ func main() {
   cache.Del("key")
 }
 ```
+
+### Event Trajectory
+
+Set `EventBufferSize` to keep a bounded, in-order history of cache operations.
+Each retained [`Event`](event.go) carries a monotonic sequence number, the key
+hash, the cost and the operation kind. Recording is lock-free and never blocks
+the data path: if the ring is full because the consumer is behind, new events
+are dropped and counted in `EventsDropped` while the events already retained
+keep their order.
+
+```go
+cache, err := ristretto.NewCache(&ristretto.Config[string, string]{
+  NumCounters:     1e7,
+  MaxCost:         1 << 30,
+  BufferItems:     64,
+  EventBufferSize: 1 << 16, // retain the most recent 65536 events
+})
+if err != nil {
+  panic(err)
+}
+defer cache.Close()
+
+cache.Set("key", "value", 1)
+cache.Wait()
+cache.Get("key")
+
+// Drain and inspect retained events, oldest first.
+for _, e := range cache.DrainEvents() {
+  fmt.Printf("seq=%d kind=%s keyHash=%d cost=%d\n", e.Seq, e.Kind, e.KeyHash, e.Cost)
+}
+// Overflow, if any, is reported independently.
+fmt.Println("dropped:", cache.EventsDropped())
+```
+
+Tracing is off by default (`EventBufferSize <= 0`), in which case the only
+per-operation cost is a single nil-pointer check.
 
 ## Benchmarks
 
